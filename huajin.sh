@@ -2346,39 +2346,134 @@ fi
 # 捕获 Ctrl+C 信号
 trap 'red "已取消操作"; exit' INT
 
+# Terminal-only decoration: no background jobs or network probes.
+panel_style() {
+    HJ_RESET="" HJ_BOLD="" HJ_DIM="" HJ_CYAN="" HJ_GREEN="" HJ_AMBER="" HJ_RED="" HJ_BLUE="" HJ_COMMAND=""
+    HJ_COLOR=0
+    if [[ -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]] &&
+       { [[ -t 1 ]] || [[ ${HUAJIN_COLOR:-auto} == always ]]; }; then
+        HJ_COLOR=1
+        HJ_RESET=$'\033[0m' HJ_BOLD=$'\033[1m' HJ_DIM=$'\033[2m'
+        HJ_CYAN=$'\033[96m' HJ_GREEN=$'\033[92m' HJ_AMBER=$'\033[93m'
+        HJ_RED=$'\033[91m' HJ_BLUE=$'\033[94m'
+        HJ_COMMAND=$'\033[1;30;106m'
+    fi
+    HJ_WIDTH="${COLUMNS:-68}"
+    [[ $HJ_WIDTH =~ ^[0-9]{1,3}$ ]] || HJ_WIDTH=68
+    (( HJ_WIDTH <= 68 )) || HJ_WIDTH=68
+    (( HJ_WIDTH >= 28 )) || HJ_WIDTH=28
+}
+
+panel_rainbow() {
+    local text="$1" offset="${2:-0}" i index
+    local -a colors=(91 93 92 96 94 95 97)
+    if [[ $HJ_COLOR != 1 ]]; then printf '%s' "$text"; return 0; fi
+    for ((i=0; i<${#text}; i++)); do
+        index=$(((i + offset) % ${#colors[@]}))
+        printf '\033[1;%sm%s' "${colors[index]}" "${text:i:1}"
+    done
+    printf '%s' "$HJ_RESET"
+}
+
+panel_rule() {
+    local i
+    printf '  %s' "$HJ_DIM"
+    for ((i=0; i<HJ_WIDTH-4; i++)); do printf '─'; done
+    printf '%s\n' "$HJ_RESET"
+}
+
+panel_intro() {
+    panel_style
+    [[ $HJ_COLOR == 1 && -t 0 && -t 1 && ${HUAJIN_ANIMATION:-1} != 0 ]] || return 0
+    local frame
+    # A bounded shimmer finishes before the input prompt is shown.
+    for ((frame=0; frame<10; frame++)); do
+        printf '\r  '
+        panel_rainbow 'H U A J I N   /   华 锦' "$frame"
+        sleep 0.045
+    done
+    printf '\r\033[2K'
+}
+
+panel_service() {
+    local label="$1" state="$2" text tone
+    case "$state" in
+        0) text="运行中"; tone="$HJ_GREEN" ;;
+        1) text="已停止"; tone="$HJ_AMBER" ;;
+        *) text="未安装"; tone="$HJ_DIM" ;;
+    esac
+    printf '%s%s%s %s● %s%s' "$HJ_DIM" "$label" "$HJ_RESET" "$tone" "$text" "$HJ_RESET"
+}
+
+panel_item() {
+    local key="$1" label="$2" tone="${3:-$HJ_CYAN}" suffix="${4:-}"
+    printf '  %s%2s%s  %s%s%s' "$tone" "$key" "$HJ_RESET" "$HJ_BOLD" "$label" "$HJ_RESET"
+    [[ -z $suffix ]] || printf '  %s%s%s' "$HJ_DIM" "$suffix" "$HJ_RESET"
+    printf '\n'
+}
+
+render_main_panel() {
+    panel_style
+    printf '\n'
+    panel_rule
+    printf '  '; panel_rainbow 'H U A J I N'; printf '\n'
+    if (( HJ_WIDTH >= 58 )); then
+        printf '  %s%s华 锦%s  %s/ IPv4 · IPv6 双栈控制台%s\n' \
+            "$HJ_BOLD" "$HJ_CYAN" "$HJ_RESET" "$HJ_DIM" "$HJ_RESET"
+    else
+        printf '  %s%s华 锦%s\n  %sIPv4 / IPv6 双栈控制台%s\n' \
+            "$HJ_BOLD" "$HJ_CYAN" "$HJ_RESET" "$HJ_DIM" "$HJ_RESET"
+    fi
+    panel_rule
+    printf '  '; panel_service Xray "${check_xray:-2}"
+    if (( HJ_WIDTH >= 58 )); then printf '    '; else printf '\n  '; fi
+    panel_service Argo "${check_argo:-2}"
+    if (( HJ_WIDTH >= 58 )); then printf '    '; else printf '\n  '; fi
+    panel_service 订阅 "${check_caddy:-2}"
+    printf '\n'
+    panel_rule
+    printf '  %s01 / 部署与服务%s\n' "$HJ_DIM" "$HJ_RESET"
+    panel_item 1 '安装华锦' "$HJ_GREEN"
+    panel_item 3 '华锦服务管理'
+    panel_item 4 'Argo 隧道管理'
+    printf '\n  %s02 / 节点与订阅%s\n' "$HJ_DIM" "$HJ_RESET"
+    panel_item 5 '查看节点与订阅'
+    panel_item 6 '修改节点配置'
+    panel_item 7 '管理节点订阅'
+    panel_item 10 'IPv4 / IPv6 自动检测'
+    printf '\n  %s03 / 维护与工具%s\n' "$HJ_DIM" "$HJ_RESET"
+    panel_item 11 '清理防火墙 · 保留 NAT' "$HJ_AMBER"
+    if (( HJ_WIDTH >= 58 )); then
+        panel_item 8 'SSH 综合工具箱' "$HJ_DIM" '未启用'
+        panel_item 9 'Sing-box 四合一' "$HJ_DIM" '未启用'
+    else
+        panel_item 8 'SSH 工具箱（未启用）' "$HJ_DIM"
+        panel_item 9 'Sing-box（未启用）' "$HJ_DIM"
+    fi
+    panel_item 2 '卸载华锦' "$HJ_RED"
+    panel_rule
+    panel_item 0 '退出面板' "$HJ_BLUE"
+    panel_rule
+    if (( HJ_WIDTH >= 58 )); then
+        printf '  %s下次 SSH 登录%s  →  %s hj %s  %s打开华锦面板%s\n\n' \
+            "$HJ_AMBER" "$HJ_RESET" "$HJ_COMMAND" "$HJ_RESET" "$HJ_DIM" "$HJ_RESET"
+    else
+        printf '  %s下次 SSH 登录%s\n  输入 %s hj %s 打开华锦面板\n\n' \
+            "$HJ_AMBER" "$HJ_RESET" "$HJ_COMMAND" "$HJ_RESET"
+    fi
+    printf '  %s选择%s %s>%s ' "$HJ_BOLD" "$HJ_RESET" "$HJ_CYAN" "$HJ_RESET"
+}
+
 # 主菜单
 menu() {
+panel_intro
 while true; do
-   check_xray &>/dev/null; check_xray=$?
-   check_caddy &>/dev/null; check_caddy=$?
-   check_argo &>/dev/null; check_argo=$?
-   check_xray_status=$(check_xray) > /dev/null 2>&1
-   check_caddy_status=$(check_caddy) > /dev/null 2>&1
-   check_argo_status=$(check_argo) > /dev/null 2>&1
-   clear
-   echo ""
-   purple "=== 华锦 · IPv4 / IPv6 双栈管理 ===\n"
-   purple " Xray 状态: ${check_xray_status}\n"
-   purple " Argo 状态: ${check_argo_status}\n"   
-   purple "Caddy 状态: ${check_caddy_status}\n"
-   green "1. 安装华锦"
-   red "2. 卸载华锦"
-   echo "==============="
-   green "3. 华锦管理"
-   green "4. Argo隧道管理"
-   echo  "==============="
-   green  "5. 查看节点信息"
-   green  "6. 修改节点配置"
-   green  "7. 管理节点订阅"
-   echo  "==============="
-   purple "8. ssh综合工具箱"
-   purple "9. 安装singbox四合一"
-   green "10. 自动检测 IPv4/IPv6 并更新已有华锦配置"
-   red "11. 自动备份并清理 IPv4/IPv6 防火墙过滤规则（保留 NAT）"
-   echo  "==============="
-   red "0. 退出脚本"
-   echo "==========="
-   reading "请输入选择(0-11): " choice || return 0
+   check_xray=0; check_xray &>/dev/null || check_xray=$?
+   check_caddy=0; check_caddy &>/dev/null || check_caddy=$?
+   check_argo=0; check_argo &>/dev/null || check_argo=$?
+   if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then clear; fi
+   render_main_panel
+   read -r choice || return 0
    echo ""
    case "${choice}" in
         1)  
@@ -2462,8 +2557,8 @@ while true; do
         5) check_nodes ;;
         6) change_config ;;
         7) disable_open_sub ;;
-        8) yellow "Upstream external toolbox disabled in this local modified edition." ;;
-        9) yellow "Install other proxy cores separately; this edition does not chain-run other scripts." ;;
+        8) yellow "此版本未启用外部 SSH 工具箱。" ;;
+        9) yellow "此版本未启用外部四合一安装，请单独安装其他代理核心。" ;;
         10) dualstack_existing ;;
         11) clear_firewall_rules ;;
         0) exit 0 ;;
