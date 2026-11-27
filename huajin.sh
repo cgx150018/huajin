@@ -608,6 +608,9 @@ dualstack_refresh_links() {
             cfport="${SUB_PUBLIC_PORT:-$current_sub_port}"
             valid_port "$cfport" || { rm -rf -- "$stage"; return 1; }
             pool_provider_url="http://$host:$cfport/$current_sub_token/cf-pool.yaml"
+            local https_base
+            https_base=$(https_subscription_base "$current_sub_token" "$current_sub_port") || https_base=""
+            [[ -z $https_base ]] || pool_provider_url="$https_base/cf-pool.yaml"
         fi
     fi
     jq '{proxies:[.[] | select(.network=="ws") | .name=("动态-"+.name)]}' \
@@ -735,9 +738,11 @@ dualstack_existing() {
         red "Restart failed; original configuration restored."
         return 1
     fi
+    if [[ -f "$caddy_config_path" ]]; then
+        repair_subscription_transport || return 1
+    fi
     dualstack_refresh_links || return 1
     if [[ -f "$caddy_config_path" ]]; then
-        ensure_clash_subscription_route || return 1
         read_caddy_subscription || return 1
         subscription_host=$(get_realip)
         publish_subscription_urls "$subscription_host" "$current_sub_port" "$current_sub_token"
@@ -1379,10 +1384,7 @@ EOF
 dualstack_refresh_links || return 1
 echo ""
 while IFS= read -r line; do echo -e "${purple}$line"; done < ${work_dir}/url.txt
-yellow "\n温馨提醒：如果是NAT机,reality端口和订阅端口需使用可用端口范围内的端口,否则reality协议不通,无法订阅\n"
-publish_subscription_urls "$IP" "$PORT" "$password"
-green "通用订阅二维码"
-$work_dir/qrencode "http://$IP:$PORT/$password"
+yellow "\nNAT 主机的 Reality 直连仍需端口映射；订阅服务启用后将显示可用入口。\n"
 echo ""
 }
 
@@ -1407,8 +1409,93 @@ fi
 }
 
 # Only exact, secret-prefixed subscription paths are published.
+https_subscription_base() {
+    local token="$1" port="$2" domain
+    [[ $token =~ ^[A-Za-z0-9_-]+$ ]] && valid_port "$port" || return 1
+    domain=$(cf_tunnel_domain) || return 1
+    jq -e --arg path "/$token/clash.yaml" --argjson port "$port" '
+      any(.inbounds[]; .listen=="127.0.0.1" and
+        .protocol=="vless" and .streamSettings.network=="tcp" and
+        any(.settings.fallbacks[]?; .path==$path and .dest==("127.0.0.1:"+($port|tostring))))
+    ' "$config_dir" >/dev/null 2>&1 || return 1
+    printf 'https://%s/%s\n' "$domain" "$token"
+}
+
+# Share the existing Tunnel HTTP origin with exact secret subscription paths.
+ensure_tunnel_subscription_routes() (
+    local token port old_token="${1:-}" stage candidate init changed=0 origin_port attempt
+    read_caddy_subscription || return 1
+    token=$current_sub_token port=$current_sub_port
+    [[ -z $old_token || $old_token =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    stage=$(mktemp -d "$work_dir/.subscription-route.XXXXXX") || return 1
+    trap 'rm -rf -- "$stage"' EXIT
+    candidate="$stage/config.json"
+    jq --arg token "$token" --arg old "$old_token" --argjson port "$port" '
+      def paths($t): ["/"+$t,"/"+$t+"/clash.yaml","/"+$t+"/cf-pool.yaml"];
+      if any(.inbounds[]; .listen=="127.0.0.1" and .protocol=="vless" and
+          .streamSettings.network=="tcp" and (.settings.fallbacks|type)=="array")
+      then .inbounds |= map(
+        if .listen=="127.0.0.1" and .protocol=="vless" and
+          .streamSettings.network=="tcp" and (.settings.fallbacks|type)=="array"
+        then .settings.fallbacks |= (
+          map(select(.path as $p |
+            ((paths($token)+(if $old!="" then paths($old) else [] end))|index($p))==null)) +
+          [paths($token)[] | {path:.,dest:("127.0.0.1:"+($port|tostring))}])
+        else . end)
+      else error("No compatible local Tunnel fallback inbound") end
+    ' "$config_dir" > "$candidate" || return 1
+    "$work_dir/xray" run -test -format json -config "$candidate" >/dev/null 2>&1 || {
+        red "HTTPS 订阅路由未通过核心校验，原配置未修改。" >&2
+        return 1
+    }
+    origin_port=$(jq -er '[.inbounds[] | select(.listen=="127.0.0.1" and
+      .protocol=="vless" and .streamSettings.network=="tcp" and
+      (.settings.fallbacks|type)=="array")][0].port' "$candidate") || return 1
+    valid_port "$origin_port" || return 1
+    # Do not restart the core when the effective configuration is unchanged.
+    if diff -q <(jq -S . "$config_dir") <(jq -S . "$candidate") >/dev/null; then return 0; fi
+    cp -p -- "$config_dir" "$config_dir.before-subscription" || return 1
+    chmod 600 "$candidate" && mv -f -- "$candidate" "$config_dir" || return 1
+    init=$(service_init_system) || init=""
+    if [[ $init == systemd ]]; then
+        systemctl restart xray && systemctl is-active --quiet xray && changed=1
+    elif [[ $init == openrc ]]; then
+        rc-service xray restart && rc-service xray status >/dev/null 2>&1 && changed=1
+    fi
+    if [[ $changed == 1 ]]; then
+        changed=0
+        for attempt in 1 2 3 4 5; do
+            if curl --noproxy '*' --silent --fail --connect-timeout 1 --max-time 2 \
+                --output "$stage/origin.yaml" \
+                "http://127.0.0.1:$origin_port/$token/clash.yaml" &&
+                cmp -s "$stage/origin.yaml" "$work_dir/clash.yaml"; then
+                changed=1
+                break
+            fi
+            [[ $attempt == 5 ]] || sleep 1
+        done
+    fi
+    if [[ $changed != 1 ]]; then
+        cp -p -- "$config_dir.before-subscription" "$config_dir"
+        if [[ $init == systemd ]]; then systemctl restart xray
+        elif [[ $init == openrc ]]; then rc-service xray restart; fi
+        red "HTTPS 订阅路由启用失败，已恢复核心配置。" >&2
+        return 1
+    fi
+    green "HTTPS 订阅已接入现有 CF 隧道，不新增公网端口。"
+)
+
+repair_subscription_transport() {
+    ensure_clash_subscription_route || return 1
+    if cf_tunnel_domain >/dev/null 2>&1; then
+        ensure_tunnel_subscription_routes "${1:-}" || return 1
+    else
+        yellow "未找到 CF 隧道域名，保留 HTTP 订阅；需放行/映射订阅端口。" >&2
+    fi
+}
+
 publish_subscription_urls() {
-    local host="${1:-}" port="${2:-80}" token="${3:-}" authority
+    local host="${1:-}" port="${2:-80}" token="${3:-}" authority https_base internal_port="${2:-80}"
     port="${SUB_PUBLIC_PORT:-$port}"
     [[ -n $host && $token =~ ^[A-Za-z0-9_-]+$ ]] || return 1
     host="${host#\[}" host="${host%\]}"
@@ -1417,8 +1504,15 @@ publish_subscription_urls() {
         valid_port "$port" || return 1
         authority="$authority:$port"
     fi
-    green "通用订阅：http://$authority/$token"
-    green "FlClash / Clash Meta 订阅：http://$authority/$token/clash.yaml"
+    https_base=$(https_subscription_base "$token" "$internal_port") || https_base=""
+    if [[ -n $https_base ]]; then
+        green "通用订阅（HTTPS，推荐）：$https_base"
+        green "FlClash / Clash Meta 订阅（HTTPS，推荐）：$https_base/clash.yaml"
+        yellow "临时 CF 隧道域名重建后可能变化，请通过 hj 查看新地址。"
+    fi
+    yellow "以下 HTTP 直连订阅仅在公网订阅端口已放行/映射时可用："
+    green "通用订阅（HTTP）：http://$authority/$token"
+    green "FlClash / Clash Meta 订阅（HTTP）：http://$authority/$token/clash.yaml"
 }
 
 read_caddy_subscription() {
@@ -1568,7 +1662,14 @@ update_caddy_subscription() {
       {print}
     ' "$staged" > "$candidate" || { rm -f -- "$staged" "$candidate"; return 1; }
     rm -f -- "$staged"
-    commit_caddy_subscription "$candidate" restart
+    commit_caddy_subscription "$candidate" restart || return 1
+    if [[ -s "$config_dir" ]] && cf_tunnel_domain >/dev/null 2>&1; then
+        if ! ensure_tunnel_subscription_routes "$old_token"; then
+            cp -p -- "${caddy_config_path}.before-clash" "$caddy_config_path" &&
+                restart_caddy || red "订阅入口回滚失败，请检查 Caddy 服务。" >&2
+            return 1
+        fi
+    fi
 }
 
 # caddy订阅配置
@@ -2229,10 +2330,10 @@ change_argo_domain() {
 # 查看节点信息和订阅链接
 check_nodes() {
 if [ ${check_xray} -eq 0 ]; then
+    repair_subscription_transport || return 1
     detect_dualstack && dualstack_refresh_links || return 1
     while IFS= read -r line; do purple "${purple}$line"; done < ${work_dir}/url.txt
     server_ip=$(get_realip)
-    ensure_clash_subscription_route || return 1
     read_caddy_subscription || return 1
     publish_subscription_urls "$server_ip" "$current_sub_port" "$current_sub_token"
 else 
@@ -2283,8 +2384,15 @@ while true; do
         1)  
             if [ ${check_xray} -eq 0 ] && [[ -s "$work_dir/clash.yaml" ]] &&
                read_caddy_subscription && caddy_subscription_ready; then
+                repair_subscription_transport &&
+                    detect_dualstack && dualstack_refresh_links || {
+                    red "订阅修复失败，节点密钥未更换，请查看上方错误。"
+                    continue
+                }
                 create_shortcut || continue
-                yellow "华锦 已经安装！"
+                server_ip=$(get_realip)
+                publish_subscription_urls "$server_ip" "$current_sub_port" "$current_sub_token"
+                yellow "华锦 已经安装，已检查并修复订阅入口。"
             else
                 install_init=$(service_init_system) || {
                     red "未发现可用的 systemd/OpenRC，停止安装，尚未修改防火墙。"
@@ -2332,6 +2440,12 @@ while true; do
                 yellow "[5/5] 生成节点与订阅..."
                 get_info || { red "节点订阅生成失败，未继续发布。"; continue; }
                 add_caddy_conf || { red "订阅服务启用失败，未启动自动维护。"; continue; }
+                repair_subscription_transport && dualstack_refresh_links || {
+                    red "订阅入口启用失败，节点已保留，请重试菜单 1。"
+                    continue
+                }
+                read_caddy_subscription &&
+                    publish_subscription_urls "$IP" "$current_sub_port" "$current_sub_token"
                 if [[ $install_init == systemd ]]; then
                     systemctl enable caddy || yellow "订阅服务已启动，但设置开机启动失败。"
                 else
