@@ -17,6 +17,7 @@ export HUAJIN_LIBRARY_ONLY=1 XRAY_CADDY_CONFIG="$TEST_DIR/Caddyfile"
 source "$SCRIPT"
 work_dir="$TEST_DIR"
 FAIL_VALIDATE=0 FAIL_RELOAD=0 FAIL_RESTART=0 FAIL_ACTIVE=0 RESTART_CALLS=0
+FAIL_HTTP=0
 caddy() {
     case "$1" in
         validate) [[ $FAIL_VALIDATE == 0 ]] ;;
@@ -24,7 +25,13 @@ caddy() {
         *) echo "Unexpected Caddy operation." >&2; return 90 ;;
     esac
 }
-curl() { echo "Unexpected network operation." >&2; return 91; }
+curl() {
+    [[ $* == *"--noproxy *"* && $* == *http://127.0.0.1:* &&
+       $* == */clash.yaml ]] || { echo "Unexpected network operation." >&2; return 91; }
+    [[ $FAIL_HTTP == 0 ]] || return 7
+    printf 200
+}
+sleep() { :; }
 systemctl() {
     case "$*" in
         'restart caddy')
@@ -141,10 +148,18 @@ if update_caddy_subscription InactiveToken 38084 >/dev/null 2>&1; then
 fi
 cmp "$caddy_config_path" "$TEST_DIR/pre-restart"
 FAIL_ACTIVE=0
+FAIL_HTTP=1
+if update_caddy_subscription DeadAfterStart 38084 >/dev/null 2>&1; then
+    echo "FAIL: running status without a working HTTP listener was accepted." >&2
+    exit 1
+fi
+cmp "$caddy_config_path" "$TEST_DIR/pre-restart"
+FAIL_HTTP=0
 update_caddy_subscription RecoveryToken 38085 >/dev/null
 grep -qF 'handle /RecoveryToken/clash.yaml {' "$caddy_config_path"
 grep -qF 'handle /RecoveryToken/cf-pool.yaml {' "$caddy_config_path"
 echo "PASS: restart/status failures propagate and restore the full original routing configuration."
+echo "PASS: a service that exits after startup fails the local subscription HTTP check."
 
 cp "$caddy_config_path" "$TEST_DIR/pre-install"
 password=InstallToken PORT=38086 FAIL_RESTART=1
@@ -161,6 +176,10 @@ fi
 [[ ! -f "$caddy_config_path" ]]
 FAIL_RESTART=0
 echo "PASS: installation failures restore an existing config or remove a failed new config."
+add_caddy_conf >/dev/null
+grep -qF 'output stderr' "$caddy_config_path"
+! grep -qF '/var/log/caddy/caddy.log' "$caddy_config_path"
+echo "PASS: new configurations do not create root-owned Caddy log files during validation."
 
 out="$(publish_subscription_urls '[2001:db8::10]' 38080 FixtureToken)"
 [[ $out == *'http://[2001:db8::10]:38080/FixtureToken'* ]]

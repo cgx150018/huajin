@@ -173,18 +173,25 @@ configure_dualstack_json() {
 }
 
 apply_dualstack_config() {
-    local candidate backup
-    candidate=$(mktemp "${config_dir}.dual.XXXXXX") || return 1
+    local stage candidate backup
+    stage=$(mktemp -d "${config_dir}.dual.XXXXXX") || return 1
+    candidate="$stage/config.json"
     if ! configure_dualstack_json "$config_dir" "$candidate" ||
-       ! "$work_dir/xray" run -test -config "$candidate"; then
+       ! "$work_dir/xray" run -test -format json -config "$candidate"; then
         rm -f -- "$candidate"
+        rmdir -- "$stage"
         red "Dual-stack config validation failed; original config preserved." >&2
         return 1
     fi
     backup="${config_dir}.before-dualstack-$(date +%Y%m%d-%H%M%S)"
-    cp -p -- "$config_dir" "$backup" || { rm -f -- "$candidate"; return 1; }
-    chmod 600 "$candidate" "$backup"
-    mv -f -- "$candidate" "$config_dir"
+    if ! cp -p -- "$config_dir" "$backup" ||
+       ! chmod 600 "$candidate" "$backup" ||
+       ! mv -f -- "$candidate" "$config_dir"; then
+        rm -f -- "$candidate"
+        rmdir -- "$stage"
+        return 1
+    fi
+    rmdir -- "$stage"
     DUALSTACK_BACKUP="$backup"
 }
 
@@ -1379,6 +1386,20 @@ read_caddy_subscription() {
         [[ ${current_sub_token:-} =~ ^[A-Za-z0-9_-]+$ ]]
 }
 
+caddy_subscription_ready() {
+    local attempt code
+    read_caddy_subscription || return 1
+    for attempt in 1 2 3 4 5; do
+        code=$(curl --noproxy '*' --silent --connect-timeout 1 --max-time 2 \
+            --output /dev/null --write-out '%{http_code}' \
+            "http://127.0.0.1:$current_sub_port/$current_sub_token/clash.yaml") || code=""
+        [[ $code == 200 ]] && return 0
+        [[ $attempt == 5 ]] || sleep 1
+    done
+    red "Caddy 订阅 HTTP 检查失败；服务可能已退出或订阅文件无法读取。" >&2
+    return 1
+}
+
 commit_caddy_subscription() {
     local candidate="$1" action="${2:-reload}" backup="${caddy_config_path}.before-clash" had_config=0 applied=0
     case "$action" in reload|restart|write) ;; *) rm -f -- "$candidate"; return 1 ;; esac
@@ -1396,7 +1417,8 @@ commit_caddy_subscription() {
     }
     case "$action" in
         write) return 0 ;;
-        reload) caddy reload --config "$caddy_config_path" --adapter caddyfile >/dev/null 2>&1 && applied=1 ;;
+        reload) caddy reload --config "$caddy_config_path" --adapter caddyfile >/dev/null 2>&1 &&
+                    caddy_subscription_ready && applied=1 ;;
         restart) restart_caddy && applied=1 ;;
     esac
     if [[ $applied != 1 ]]; then
@@ -1500,11 +1522,7 @@ candidate=$(mktemp "${caddy_config_path}.install.XXXXXX") || return 1
 {
     auto_https off
     log {
-        output file /var/log/caddy/caddy.log {
-            roll_size 10MB
-            roll_keep 10
-            roll_keep_for 720h
-        }
+        output stderr
     }
 }
 
@@ -1728,7 +1746,7 @@ if command -v caddy &>/dev/null; then
     else
         systemctl restart caddy && systemctl is-active --quiet caddy
     fi
-    if [ $? -eq 0 ]; then
+    if [ $? -eq 0 ] && caddy_subscription_ready; then
         green "caddy 服务已成功重启\n"
     else
         red "caddy 重启失败\n"
@@ -2209,7 +2227,10 @@ while true; do
                 install_caddy
                 manage_packages install jq unzip iptables openssl coreutils lsof iproute2
                 detect_dualstack || continue
-                install_xray || continue
+                install_xray || {
+                    red "华锦安装未完成：核心下载、配置或防火墙步骤失败，尚未进入服务创建；请查看上方错误。"
+                    continue
+                }
 
                 if [[ $install_init == systemd ]]; then
                     main_systemd_services

@@ -280,4 +280,31 @@ if configure_dualstack_json "$TEST_DIR/invalid.json" "$TEST_DIR/invalid-output.j
     exit 1
 fi
 printf '%s\n' 'PASS: malformed JSON is rejected.'
+
+# Xray cannot infer JSON from mktemp's random filename suffix.
+work_dir="$TEST_DIR/core-check"
+mkdir "$work_dir"
+config_dir="$work_dir/config.json"
+cp "$TEST_DIR/input.json" "$config_dir"
+cat > "$work_dir/xray" <<'SH'
+#!/usr/bin/env bash
+[[ $1 == run && $2 == -test && $3 == -format &&
+   $4 == json && $5 == -config && $6 == *.json && -s $6 ]] || exit 23
+[[ ${MOCK_REJECT_CONFIG:-0} != 1 ]] || exit 23
+SH
+chmod +x "$work_dir/xray"
+IPV4_OK=1 IPV6_OK=1 XRAY_LISTEN_V6=1
+apply_dualstack_config
+[[ -s $DUALSTACK_BACKUP ]]
+assert_json '.inbounds | length == 5' "$config_dir" \
+    'temporary candidate has a .json suffix and explicit JSON format before committing'
+[[ -z $(find "$work_dir" -maxdepth 1 -name '*.dual.*' -print) ]]
+cp "$config_dir" "$TEST_DIR/before-rejected.json"
+if MOCK_REJECT_CONFIG=1 apply_dualstack_config >/dev/null 2>&1; then
+    printf '%s\n' 'FAIL: rejected core configuration was committed.' >&2
+    exit 1
+fi
+cmp "$config_dir" "$TEST_DIR/before-rejected.json"
+[[ -z $(find "$work_dir" -maxdepth 1 -name '*.dual.*' -print) ]]
+printf '%s\n' 'PASS: failed core validation preserves the existing configuration.'
 printf '%s\n' 'All offline dual-stack JSON tests passed.'
