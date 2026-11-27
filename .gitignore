@@ -1,0 +1,12 @@
+# Publication allowlist. Never commit generated nodes, credentials or binaries.
+*
+!/.gitignore
+!/.gitattributes
+!/LICENSE
+!/README.md
+!/THIRD_PARTY_NOTICES.md
+!/huajin.sh
+!/install.sh
+!/tests_*.sh
+!/cf_client_optimize.py
+!/CF-使用说明.md
