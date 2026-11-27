@@ -652,21 +652,18 @@ dualstack_refresh_links() {
 
 # Match upstream's filter-only reset; never flush NAT or the nftables ruleset.
 clear_firewall_rules() {
-    local answer="${XRAY_CLEAR_FIREWALL:-}" backup tool chain
+    local answer="${XRAY_CLEAR_FIREWALL:-1}" backup tool chain
     local -a tools=()
     if [[ $answer == 0 ]]; then
         yellow "Firewall reset skipped."
         return 0
     fi
-    yellow "WARNING: clears local IPv4/IPv6 filter rules and sets filter policies to ACCEPT."
-    yellow "NAT tables and provider mappings are preserved. Previously blocked services may become reachable."
     if [[ $answer != 1 ]]; then
-        read -r -p "Type CLEAR to back up and clear firewall rules, or Enter to skip: " answer || return 1
-        if [[ $answer != CLEAR ]]; then
-            yellow "Firewall reset skipped."
-            return 0
-        fi
+        red "XRAY_CLEAR_FIREWALL 仅支持 1（清理）或 0（跳过），尚未修改规则。" >&2
+        return 1
     fi
+    yellow "自动备份并清理本机 IPv4/IPv6 防火墙过滤规则，默认策略设为 ACCEPT。"
+    yellow "保留 NAT 和服务商端口映射；原先被拦截的服务可能对外开放。"
     for tool in iptables ip6tables; do
         if command -v "$tool" >/dev/null 2>&1; then
             command -v "${tool}-save" >/dev/null 2>&1 || {
@@ -1129,7 +1126,8 @@ install_xray() {
     install_xray_binaries || return 1
 
    # 生成随机UUID和密码
-    password=$(< /dev/urandom tr -dc 'A-Za-z0-9' | head -c 24)
+    password=$(openssl rand -hex 12) || return 1
+    [[ $password =~ ^[0-9a-f]{24}$ ]] || return 1
     GRPC_PORT=$(($PORT + 1))
     XHTTP_PORT=$(($PORT + 2))
 
@@ -1954,7 +1952,8 @@ if [ ${check_xray} -eq 0 ]; then
             ;; 
         2)
             server_ip=$(get_realip)
-            password=$(tr -dc A-Za-z < /dev/urandom | head -c 32) 
+            password=$(openssl rand -hex 16) || return 1
+            [[ $password =~ ^[0-9a-f]{32}$ ]] || return 1
             read_caddy_subscription || return 1
             sub_port="$current_sub_port"
             update_caddy_subscription "$password" "$sub_port" || return 1
@@ -2192,7 +2191,7 @@ while true; do
    purple "8. ssh综合工具箱"
    purple "9. 安装singbox四合一"
    green "10. 自动检测 IPv4/IPv6 并更新已有华锦配置"
-   red "11. Back up and clear IPv4/IPv6 filter rules (preserve NAT)"
+   red "11. 自动备份并清理 IPv4/IPv6 防火墙过滤规则（保留 NAT）"
    echo  "==============="
    red "0. 退出脚本"
    echo "==========="

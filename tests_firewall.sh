@@ -35,11 +35,15 @@ nft() {
 
 XRAY_CLEAR_FIREWALL=0 clear_firewall_rules >/dev/null
 [[ ! -s $log ]]
-printf '\n' | clear_firewall_rules >/dev/null
+if XRAY_CLEAR_FIREWALL=invalid clear_firewall_rules >/dev/null 2>&1; then
+    echo 'FAIL: invalid firewall setting accepted' >&2
+    exit 1
+fi
 [[ ! -s $log ]]
-echo 'PASS: skip and default confirmation never call firewall commands.'
+echo 'PASS: explicit skip and invalid settings never call firewall commands.'
 
-XRAY_CLEAR_FIREWALL=1 clear_firewall_rules >/dev/null
+unset XRAY_CLEAR_FIREWALL
+clear_firewall_rules </dev/null >/dev/null
 [[ $(head -n2 "$log") == $'backup-v4\nbackup-v6' ]]
 grep -qx 'iptables -t filter -P INPUT ACCEPT' "$log"
 ! grep -q -- '-t nat' "$log"
@@ -52,6 +56,7 @@ flush_line=$(grep -n 'iptables -t filter -F' "$log" | cut -d: -f1)
 backup=$(find "$work_dir/firewall-backups" -name iptables.rules -print -quit)
 grep -qx ':INPUT DROP \[0:0\]' "$backup"
 echo 'PASS: backups precede mutation; ACCEPT precedes filter flush; NAT and nftables untouched.'
+echo 'PASS: default reset completes without reading interactive input.'
 
 : > "$log"
 work_dir="$scratch/failing"
