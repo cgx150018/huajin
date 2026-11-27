@@ -622,8 +622,8 @@ dualstack_refresh_links() {
        else . end) as $nodes |
       {"mixed-port":7890,"allow-lan":false,mode:"rule","log-level":"info",ipv6:($ipv6==1),
        profile:{"store-selected":true},proxies:$nodes,
-       "proxy-groups":[{name:"节点选择",type:"select",proxies:["自动选择","CF自动优选","CF手动选择"]+[$nodes[].name]},
-         {name:"自动选择",type:"url-test",proxies:["CF自动优选"]+[$nodes[]|select(.network!="ws")|.name],
+       "proxy-groups":[{name:"节点选择",type:"select",proxies:(["自动选择","CF自动优选","CF手动选择"]+[$nodes[].name])},
+         {name:"自动选择",type:"url-test",proxies:(["CF自动优选"]+[$nodes[]|select(.network!="ws")|.name]),
           url:"https://www.gstatic.com/generate_204",interval:300,tolerance:50,lazy:false},
          ({name:"CF自动优选",type:"url-test",proxies:[$nodes[]|select(.network=="ws")|.name],
           url:"https://www.gstatic.com/generate_204",interval:300,tolerance:50,lazy:false}
@@ -668,6 +668,15 @@ clear_firewall_rules() {
     if [[ $answer != 1 ]]; then
         red "XRAY_CLEAR_FIREWALL 仅支持 1（清理）或 0（跳过），尚未修改规则。" >&2
         return 1
+    fi
+    local capabilities
+    capabilities=$(awk '$1=="CapEff:" {print $2; exit}' \
+        "${HUAJIN_CAP_STATUS:-/proc/self/status}" 2>/dev/null) || capabilities=""
+    if [[ $capabilities =~ ^[0-9a-fA-F]{8,16}$ ]] &&
+       (( (16#${capabilities: -8} & 4096) == 0 )); then
+        yellow "容器未授予 CAP_NET_ADMIN，无法清理防火墙；不修改任何规则，继续安装。"
+        yellow "入站端口请在服务商控制台放行/映射，脚本无法绕过宿主机限制。"
+        return 0
     fi
     yellow "自动备份并清理本机 IPv4/IPv6 防火墙过滤规则，默认策略设为 ACCEPT。"
     yellow "保留 NAT 和服务商端口映射；原先被拦截的服务可能对外开放。"
@@ -987,53 +996,55 @@ manage_packages() {
         return 1
     fi
 
-    action=$1
+    local action="$1" package status
+    local -a pending=()
     shift
-
+    case "$action" in install|uninstall) ;; *) red "Unknown action: $action"; return 1 ;; esac
     for package in "$@"; do
-        if [ "$action" == "install" ]; then
-            if command -v "$package" &>/dev/null; then
-                green "${package} already installed"
-                continue
-            fi
-            yellow "正在安装 ${package}..."
-            if command -v apt &>/dev/null; then
-                DEBIAN_FRONTEND=noninteractive apt-get update -y && apt install -y "$package"
-            elif command -v dnf &>/dev/null; then
-                dnf update -y && dnf install -y "$package"
-            elif command -v yum &>/dev/null; then
-                yum update -y && yum install -y "$package"
-            elif command -v apk &>/dev/null; then
-                apk update && apk add "$package"
-            else
-                red "Unknown system!"
-                return 1
-            fi
-        elif [ "$action" == "uninstall" ]; then
-            if ! command -v "$package" &>/dev/null; then
-                yellow "${package} is not installed"
-                continue
-            fi
-            yellow "正在卸载 ${package}..."
-            if command -v apt &>/dev/null; then
-                apt remove -y "$package" && apt autoremove -y
-            elif command -v dnf &>/dev/null; then
-                dnf remove -y "$package" && dnf autoremove -y
-            elif command -v yum &>/dev/null; then
-                yum remove -y "$package" && yum autoremove -y
-            elif command -v apk &>/dev/null; then
-                apk del "$package"
-            else
-                red "Unknown system!"
-                return 1
-            fi
+        status=missing
+        if command -v dpkg-query >/dev/null 2>&1; then
+            [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null) != 'install ok installed' ]] ||
+                status=installed
+        elif command -v apk >/dev/null 2>&1; then
+            apk info -e "$package" >/dev/null 2>&1 && status=installed
+        elif command -v rpm >/dev/null 2>&1; then
+            rpm -q "$package" >/dev/null 2>&1 && status=installed
+        elif command -v "$package" >/dev/null 2>&1; then
+            status=installed
+        fi
+        if [[ $action == install && $status == installed ]]; then
+            green "${package} 已安装，跳过。"
+        elif [[ $action == uninstall && $status == missing ]]; then
+            yellow "${package} 未安装，跳过。"
         else
-            red "Unknown action: $action"
-            return 1
+            pending+=("$package")
         fi
     done
-
-    return 0
+    [[ ${#pending[@]} -gt 0 ]] || return 0
+    yellow "依赖批量处理：${pending[*]}"
+    if command -v apt-get >/dev/null 2>&1; then
+        if [[ $action == install ]]; then
+            if [[ ${HUAJIN_APT_UPDATED:-0} != 1 ]]; then
+                apt-get update || return 1
+                HUAJIN_APT_UPDATED=1
+            fi
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pending[@]}"
+        else
+            DEBIAN_FRONTEND=noninteractive apt-get remove -y "${pending[@]}"
+        fi
+    elif command -v apk >/dev/null 2>&1; then
+        if [[ $action == install ]]; then apk add --no-cache "${pending[@]}"
+        else apk del "${pending[@]}"; fi
+    elif command -v dnf >/dev/null 2>&1; then
+        if [[ $action == install ]]; then dnf install -y "${pending[@]}"
+        else dnf remove -y "${pending[@]}"; fi
+    elif command -v yum >/dev/null 2>&1; then
+        if [[ $action == install ]]; then yum install -y "${pending[@]}"
+        else yum remove -y "${pending[@]}"; fi
+    else
+        red "Unknown system!"
+        return 1
+    fi
 }
 
 # 获取ip
@@ -1051,6 +1062,21 @@ get_realip() {
 }
 
 # Stage and validate every download before replacing any installed executable.
+installed_xray_binaries_ready() {
+    local output private public
+    [[ -x "$work_dir/$server_name" && -x "$work_dir/argo" &&
+       -s "$work_dir/qrencode" ]] || return 1
+    output=$("$work_dir/$server_name" version 2>/dev/null) || return 1
+    [[ $output == *Xray* ]] || return 1
+    output=$("$work_dir/argo" --version 2>/dev/null) || return 1
+    [[ $output == *cloudflared* ]] || return 1
+    [[ $(od -An -tx1 -N4 "$work_dir/qrencode" | tr -d ' \r\n') == 7f454c46 ]] || return 1
+    output=$("$work_dir/$server_name" x25519 2>/dev/null) || return 1
+    private=$(awk '/^PrivateKey:/ {print $2; exit}' <<< "$output")
+    public=$(awk '/^Password \(PublicKey\):/ {print $3; exit} /^Public[ Kk]ey:/ {print $NF; exit} /^Password:/ {print $2; exit}' <<< "$output")
+    [[ -n $private && -n $public ]]
+}
+
 install_xray_binaries() (
     local stage="" file output key_output private public committed=0
     local -a installed=()
@@ -1073,17 +1099,24 @@ install_xray_binaries() (
             fi
         fi
     }
+    if [[ ${HUAJIN_FORCE_DOWNLOAD:-0} != 1 ]] && installed_xray_binaries_ready; then
+        green "已下载的 Xray、隧道和二维码程序检查通过，直接复用，不重复下载。"
+        return 0
+    fi
     mkdir -p -- "$work_dir" && chmod 755 "$work_dir" || return 1
     stage=$(mktemp -d "$work_dir/.download.XXXXXX") || return 1
     trap cleanup_downloads EXIT
     trap 'exit 1' HUP INT TERM
     mkdir "$stage/backup" || return 1
-    if ! curl --noproxy '*' -fLsS --connect-timeout 10 --max-time 120 --retry 2 --retry-delay 1 \
+    yellow "[下载 1/3] Xray 核心（显示下载进度）..."
+    if ! curl --noproxy '*' -fL --progress-bar --show-error --connect-timeout 10 --max-time 120 --retry 1 --retry-delay 1 \
             -o "$stage/xray.zip" "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${ARCH_ARG}.zip" ||
-       ! curl --noproxy '*' -fLsS --connect-timeout 10 --max-time 120 --retry 2 --retry-delay 1 \
-            -o "$stage/qrencode" "https://github.com/eooce/test/releases/download/${ARCH}/qrencode-linux-${ARCH}" ||
-       ! curl --noproxy '*' -fLsS --connect-timeout 10 --max-time 120 --retry 2 --retry-delay 1 \
-            -o "$stage/argo" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}"; then
+       ! { yellow "[下载 2/3] 二维码程序...";
+           curl --noproxy '*' -fL --progress-bar --show-error --connect-timeout 10 --max-time 120 --retry 1 --retry-delay 1 \
+            -o "$stage/qrencode" "https://github.com/eooce/test/releases/download/${ARCH}/qrencode-linux-${ARCH}"; } ||
+       ! { yellow "[下载 3/3] Cloudflare 隧道程序...";
+           curl --noproxy '*' -fL --progress-bar --show-error --connect-timeout 10 --max-time 120 --retry 1 --retry-delay 1 \
+            -o "$stage/argo" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}"; }; then
         red "Download failed; existing binaries and firewall were not changed." >&2
         return 1
     fi
@@ -1119,7 +1152,7 @@ install_xray_binaries() (
 # 下载并安装 xray,cloudflared
 install_xray() {
     clear
-    purple "正在安装华锦中，请稍等..."
+    purple "[2/5] 准备华锦核心，首次下载会显示进度..."
     ARCH_RAW=$(uname -m)
     case "${ARCH_RAW}" in
         'x86_64') ARCH='amd64'; ARCH_ARG='64' ;;
@@ -1143,6 +1176,7 @@ install_xray() {
     public_key=$(awk '/^Password \(PublicKey\):/ {print $3; exit} /^Public[ Kk]ey:/ {print $NF; exit} /^Password:/ {print $2; exit}' <<< "$output")
     [[ -n $private_key && -n $public_key ]] || { red "Reality key generation failed." >&2; return 1; }
 
+    yellow "[3/5] 自动处理防火墙并生成配置..."
     clear_firewall_rules || return 1
 
    # 生成配置文件
@@ -1207,6 +1241,26 @@ EOF
     chmod 600 "$config_dir"
     apply_dualstack_config || return 1
 }
+# Resume an interrupted install without changing existing node credentials.
+resume_xray_install() {
+    "$work_dir/xray" run -test -format json -config "$config_dir" >/dev/null 2>&1 || return 1
+    UUID=$(jq -er '[.inbounds[]|select(.protocol=="vless")][0].settings.clients[0].id' "$config_dir") || return 1
+    GRPC_PORT=$(jq -er '[.inbounds[]|select(.streamSettings.network=="grpc")][0].port' "$config_dir") || return 1
+    XHTTP_PORT=$(jq -er '[.inbounds[]|select(.streamSettings.network=="xhttp")][0].port' "$config_dir") || return 1
+    ARGO_PORT=$(jq -er '[.inbounds[]|select(.streamSettings.network=="tcp" and .settings.fallbacks!=null)][0].port' "$config_dir") || return 1
+    private_key=$(jq -er '[.inbounds[]|select(.streamSettings.network=="grpc")][0].streamSettings.realitySettings.privateKey' "$config_dir") || return 1
+    output=$("$work_dir/xray" x25519 -i "$private_key") || return 1
+    public_key=$(awk '/^Password \(PublicKey\):/ {print $3; exit} /^Public[ Kk]ey:/ {print $NF; exit} /^Password:/ {print $2; exit}' <<< "$output")
+    [[ -n $public_key ]] || return 1
+    if read_caddy_subscription; then
+        PORT=$current_sub_port password=$current_sub_token
+    else
+        PORT=$((GRPC_PORT - 1))
+        password=$(openssl rand -hex 12) || return 1
+    fi
+    green "发现上次未完成的安装，保留原节点密钥，继续完成服务与订阅。"
+}
+
 # debian/ubuntu/centos 守护进程
 main_systemd_services() {
     cat > /etc/systemd/system/xray.service << EOF
@@ -1253,13 +1307,12 @@ EOF
         yum update -y ca-certificates
         bash -c 'echo "0 0" > /proc/sys/net/ipv4/ping_group_range'
     fi
-    bash -c 'echo "0 0" > /proc/sys/net/ipv4/ping_group_range'
-    systemctl daemon-reload
-    systemctl enable xray
-    systemctl is-active --quiet xray || systemctl start xray
-    systemctl enable tunnel
-    systemctl start tunnel
-    systemctl is-active --quiet tunnel || systemctl start xray
+    (echo "0 0" > /proc/sys/net/ipv4/ping_group_range) 2>/dev/null || true
+    systemctl daemon-reload || return 1
+    systemctl enable xray tunnel || return 1
+    systemctl restart xray tunnel || return 1
+    systemctl is-active --quiet xray &&
+        systemctl is-active --quiet tunnel
 }
 # 适配alpine 守护进程
 alpine_openrc_services() {
@@ -1293,7 +1346,7 @@ EOF
 
 
 get_info() {  
-  clear
+  yellow "正在获取隧道地址并生成订阅，CF 候选检查需要一些时间..."
   IP=$(get_realip)
 
   isp=$(curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://api.ip.sb/geoip" | tr -d '\n' | awk -F\" '{c="";i="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="isp")i=$(x+2)};if(c&&i)print c"-"i}' | sed 's/ /_/g' || curl -sm 3 -H "User-Agent: Mozilla/5.0" "https://ipapi.co/json" | tr -d '\n' | awk -F\" '{c="";o="";for(x=1;x<=NF;x++){if($x=="country_code")c=$(x+2);if($x=="org")o=$(x+2)};if(c&&o)print c"-"o}' | sed 's/ /_/g' || echo "vps")
@@ -1335,6 +1388,10 @@ echo ""
 
 # 处理ubuntu系统中没有caddy源的问题
 install_caddy () {
+if command -v caddy >/dev/null 2>&1; then
+    green "caddy 已安装，跳过。"
+    return 0
+fi
 if [ -f /etc/os-release ] && (grep -q "Ubuntu" /etc/os-release || grep -q "Debian GNU/Linux 11" /etc/os-release); then
     purple "安装依赖中...\n"
     apt install -y debian-keyring debian-archive-keyring apt-transport-https
@@ -2213,42 +2270,68 @@ while true; do
    echo  "==============="
    red "0. 退出脚本"
    echo "==========="
-   reading "请输入选择(0-11): " choice
+   reading "请输入选择(0-11): " choice || return 0
    echo ""
    case "${choice}" in
         1)  
-            if [ ${check_xray} -eq 0 ]; then
+            if [ ${check_xray} -eq 0 ] && [[ -s "$work_dir/clash.yaml" ]] &&
+               read_caddy_subscription && caddy_subscription_ready; then
                 yellow "华锦 已经安装！"
             else
                 install_init=$(service_init_system) || {
                     red "未发现可用的 systemd/OpenRC，停止安装，尚未修改防火墙。"
                     continue
                 }
-                install_caddy
-                manage_packages install jq unzip iptables openssl coreutils lsof iproute2
-                detect_dualstack || continue
-                install_xray || {
-                    red "华锦安装未完成：核心下载、配置或防火墙步骤失败，尚未进入服务创建；请查看上方错误。"
+                yellow "[1/5] 检查安装依赖，已安装的直接跳过..."
+                install_caddy &&
+                    manage_packages install jq unzip iptables openssl coreutils lsof iproute2 || {
+                    red "依赖安装失败，请检查上方包管理器错误后重试。"
                     continue
                 }
+                yellow "正在检测 IPv4/IPv6..."
+                detect_dualstack || continue
+                if [[ -s "$config_dir" ]]; then
+                    resume_xray_install || {
+                        red "现有配置无法恢复，已保留原文件，请检查核心配置。"
+                        continue
+                    }
+                else
+                    install_xray || {
+                    red "华锦安装未完成：核心下载、配置或防火墙步骤失败，尚未进入服务创建；请查看上方错误。"
+                    continue
+                    }
+                fi
 
+                yellow "[4/5] 启动华锦与隧道服务..."
                 if [[ $install_init == systemd ]]; then
-                    main_systemd_services
+                    main_systemd_services || {
+                        red "服务启动失败：请查看 journalctl -u xray -u tunnel -n 30。"
+                        continue
+                    }
                 elif [[ $install_init == openrc ]]; then
-                    alpine_openrc_services
+                    alpine_openrc_services || continue
                     change_hosts
-                    rc-service xray restart
-                    rc-service tunnel restart
+                    rc-service xray restart && rc-service tunnel restart || {
+                        red "华锦或隧道服务启动失败，请查看上方错误。"
+                        continue
+                    }
                 else
                     echo "Unsupported init system"
                     exit 1 
                 fi
 
                 sleep 3
+                yellow "[5/5] 生成节点与订阅..."
                 get_info || { red "节点订阅生成失败，未继续发布。"; continue; }
                 add_caddy_conf || { red "订阅服务启用失败，未启动自动维护。"; continue; }
+                if [[ $install_init == systemd ]]; then
+                    systemctl enable caddy || yellow "订阅服务已启动，但设置开机启动失败。"
+                else
+                    rc-update add caddy default || yellow "订阅服务已启动，但设置开机启动失败。"
+                fi
                 create_shortcut || continue
                 enable_cf_maintenance || red "节点已安装，但自动维护未启用，请检查初始化环境。"
+                green "华锦安装完成。"
             fi
            ;;
         2) uninstall_xray ;;
@@ -2264,7 +2347,7 @@ while true; do
         0) exit 0 ;;
         *) red "无效的选项，请输入 0 到 11" ;; 
    esac
-   read -n 1 -s -r -p $'\033[1;91m按任意键继续...\033[0m'
+   read -n 1 -s -r -p $'\033[1;91m按任意键继续...\033[0m' || return 0
 done
 }
 if [[ ${HUAJIN_LIBRARY_ONLY:-0} != 1 ]]; then

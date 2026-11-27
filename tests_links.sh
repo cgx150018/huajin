@@ -26,6 +26,7 @@ source "$SCRIPT"
 work_dir="$TEST_DIR"
 config_dir="$work_dir/config.json"
 client_dir="$work_dir/url.txt"
+XRAY_TUNNEL_SERVICE_FILE="$work_dir/no-live-service"
 CFIP=legacy-value-must-not-be-used.invalid CFPORT=443
 CFIP4=104.16.0.1 CFIP6=2606:4700::6810:1
 NODE_NAME='测试节点'

@@ -69,12 +69,12 @@ curl() {
                 return
             fi
             jq -nc --argjson family "$family" --argjson type "$type" '
-              {Answer:
+              {Answer:(
                 [{type:$type,data:(if $family==4 then "203.0.113.99" else "2001:db8::99" end)},
                  {type:5,data:"not-an-address.example"}] +
                 [range(1;13) as $n |
                   {type:$type,data:(if $family==4 then "104.16.0."+($n|tostring)
-                    else "2606:4700::"+($n|tostring) end)}]}'
+                    else "2606:4700::"+($n|tostring) end)}])}'
             ;;
         https://fixture.trycloudflare.com:443/vless-argo)
             [[ -n "$resolve" ]] || return 94

@@ -9,6 +9,8 @@ trap 'rm -rf -- "$scratch"' EXIT
 work_dir="$scratch/install"
 log="$scratch/commands.log"
 touch "$log"
+export HUAJIN_CAP_STATUS="$scratch/cap-status"
+printf 'CapEff:\t0000000000001000\n' > "$HUAJIN_CAP_STATUS"
 
 # All firewall commands are mocks; never touch the test machine firewall.
 iptables() { printf 'iptables %s\n' "$*" >> "$log"; }
@@ -43,6 +45,11 @@ fi
 echo 'PASS: explicit skip and invalid settings never call firewall commands.'
 
 unset XRAY_CLEAR_FIREWALL
+printf 'CapEff:\t00000000800405fb\n' > "$HUAJIN_CAP_STATUS"
+clear_firewall_rules </dev/null >/dev/null
+[[ ! -s $log ]]
+echo 'PASS: restricted containers continue without touching any firewall rules.'
+printf 'CapEff:\t0000000000001000\n' > "$HUAJIN_CAP_STATUS"
 clear_firewall_rules </dev/null >/dev/null
 [[ $(head -n2 "$log") == $'backup-v4\nbackup-v6' ]]
 grep -qx 'iptables -t filter -P INPUT ACCEPT' "$log"
@@ -66,4 +73,12 @@ if FAIL_BACKUP=1 XRAY_CLEAR_FIREWALL=1 clear_firewall_rules >/dev/null 2>&1; the
 fi
 [[ $(cat "$log") == 'backup-v4' ]]
 echo 'PASS: backup failure aborts before any firewall mutation.'
+: > "$log"
+HUAJIN_CAP_STATUS="$scratch/unknown"
+if FAIL_BACKUP=1 clear_firewall_rules >/dev/null 2>&1; then
+    echo 'FAIL: unknown capabilities bypassed backup failure' >&2
+    exit 1
+fi
+[[ $(cat "$log") == 'backup-v4' ]]
+echo 'PASS: unknown capabilities do not bypass actual backup failures.'
 echo 'All mocked firewall tests passed.'

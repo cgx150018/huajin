@@ -39,7 +39,7 @@ assert_originals() {
 }
 curl() {
     local out="" url="" args="$*"
-    [[ $args == *--noproxy* && $args == *-fLsS* && $args == *--max-time* &&
+    [[ $args == *--noproxy* && $args == *-fL* && $args == *--progress-bar* && $args == *--max-time* &&
        $args == *--connect-timeout* && $args == *--retry* ]] || return 98
     while (($#)); do
         case "$1" in
@@ -110,3 +110,12 @@ install_xray_binaries
 [[ $(cat "$config_dir") == 'original configuration' ]]
 [[ -z $(find "$work_dir" -maxdepth 1 -name '.download.*' -print) ]]
 echo "PASS: all validated binaries replace their prior versions and staging is removed."
+MODE=download_fail
+install_xray_binaries
+echo "PASS: valid installed binaries are reused without network downloads."
+if HUAJIN_FORCE_DOWNLOAD=1 install_xray_binaries >/dev/null 2>&1; then
+    echo "FAIL: forced download was skipped." >&2
+    exit 1
+fi
+[[ $("$work_dir/xray" version) == 'Xray test' ]]
+echo "PASS: forced refresh attempts a download and preserves installed binaries on failure."
