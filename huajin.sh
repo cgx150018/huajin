@@ -1841,6 +1841,12 @@ uninstall_xray() {
                 systemctl daemon-reload || true
             fi
            # 删除配置文件和日志
+           local shortcut
+           for shortcut in /usr/bin/hj /usr/bin/huajin; do
+               if [[ -L "$shortcut" && $(readlink -- "$shortcut") == "$work_dir/huajin.sh" ]]; then
+                   rm -f -- "$shortcut"
+               fi
+           done
            rm -rf "${work_dir}" || true
 	       rm -rf /etc/systemd/system/xray.service /etc/systemd/system/tunnel.service 2>/dev/null	
            
@@ -1876,8 +1882,9 @@ create_shortcut() {
   fi
   chmod 700 "$work_dir/huajin.sh" || return 1
   ln -sf "$work_dir/huajin.sh" /usr/bin/huajin || return 1
-  if [ -s /usr/bin/huajin ]; then
-    green "\n快捷指令 huajin 创建成功，输入 huajin 打开华锦菜单。\n"
+  ln -sf "$work_dir/huajin.sh" /usr/bin/hj || return 1
+  if [[ -s /usr/bin/huajin && -s /usr/bin/hj ]]; then
+    green "\n快捷指令 hj 创建成功，下次 SSH 登录后输入 hj 打开华锦菜单（huajin 仍可用）。\n"
   else
     red "\n快捷指令创建失败\n"
     return 1
@@ -2276,6 +2283,7 @@ while true; do
         1)  
             if [ ${check_xray} -eq 0 ] && [[ -s "$work_dir/clash.yaml" ]] &&
                read_caddy_subscription && caddy_subscription_ready; then
+                create_shortcut || continue
                 yellow "华锦 已经安装！"
             else
                 install_init=$(service_init_system) || {
